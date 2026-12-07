@@ -7,8 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachWebSocketServer } from './src/ws.js';
 import {
-  createGame, playTile, drawTile, drawAllStock, passTurn, viewFor,
-  MIN_PLAYERS, MAX_PLAYERS, legalPlacements,
+  createGame, playTile, drawTile, drawAllStock, passTurn, viewFor, handSums,
+  loserIndex, pushLog, MIN_PLAYERS, MAX_PLAYERS, legalPlacements,
 } from './src/game.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -46,14 +46,31 @@ function publicRoom(room) {
     code: room.code,
     hostId: room.hostId,
     status: room.game ? room.game.status : 'lobby',
-    players: room.players.map((p) => ({ id: p.id, name: p.name, connected: p.connected })),
-    spectators: room.spectators.map((p) => ({ id: p.id, name: p.name })),
+    players: room.players.map((p) => ({
+      id: p.id, name: p.name, connected: p.connected, seat: p.seat, gameSeat: seatOf(room, p),
+    })),
+    // Fila de espera na ordem de chegada: o 1º da fila é o 5º jogador da sala.
+    queue: room.queue.map((p, i) => ({
+      id: p.id, name: p.name, connected: p.connected, place: MAX_PLAYERS + i + 1, gameSeat: seatOf(room, p),
+    })),
     maxPlayers: MAX_PLAYERS,
     minPlayers: MIN_PLAYERS,
-    // Placar de vitórias por nome, acumulado durante a vida da sala.
-    scores: room.players.map((p) => ({ name: p.name, wins: room.scores[p.name] || 0 })),
+    // Placar de vitórias por nome, acumulado durante a vida da sala (inclui quem
+    // está na fila: sair da mesa não apaga as vitórias).
+    scores: everyone(room).map((p) => ({ name: p.name, wins: room.scores[p.name] || 0 })),
     lastWinner: room.lastWinnerName || null,
   };
+}
+
+/**
+ * Assento que o jogador ocupava na partida em curso/recém-terminada. No fim da
+ * partida a troca de lugar muda os assentos da sala, então a visão final é
+ * montada por este mapa (e não por player.seat) para cada um ver a mão certa.
+ */
+function seatOf(room, player) {
+  const map = room.gameSeats;
+  if (!map || !map.has(player.id)) return -1;
+  return map.get(player.id);
 }
 
 // Contabiliza a vitória uma única vez quando a partida termina.
@@ -62,7 +79,9 @@ function countResult(room) {
   if (!g || g.status !== 'finished' || g.counted) return;
   g.counted = true;
   if (g.winner !== null) {
-    const name = room.players.find((p) => p.seat === g.winner)?.name;
+    // O nome vem da própria partida: no fim dela os assentos da sala já podem
+    // ter mudado (troca de lugar), então room.players[seat] não serve.
+    const name = g.players[g.winner]?.id;
     if (name) {
       room.scores[name] = (room.scores[name] || 0) + 1;
       room.lastWinnerName = name;
@@ -70,30 +89,76 @@ function countResult(room) {
   }
 }
 
+/**
+ * Troca de lugar no fim da partida: perde quem ficou com a maior contagem na
+ * mão. O perdedor sai da mesa e vai para o FIM da fila; o primeiro da fila
+ * assume o assento vago.
+ *
+ * Com 6 na sala (4 na mesa + 5º e 6º na fila), o perdedor fica em 6º, o 6º vira
+ * 5º e o 5º senta — exatamente o que a rotação FIFO faz. Sem ninguém na fila a
+ * mesa continua igual, pois não há quem entrar.
+ */
+function rotateAfterGame(room) {
+  const g = room.game;
+  if (!g || g.status !== 'finished' || g.rotated) return;
+  g.rotated = true; // uma troca por partida
+
+  const seat = loserIndex(g);
+  const loser = seat === null ? null : room.players.find((p) => p.seat === seat);
+  const incoming = room.queue[0];
+  if (!loser || !incoming) return;
+
+  const points = handSums(g)[seat];
+  // Perdedor para o fim da fila...
+  room.players = room.players.filter((p) => p !== loser);
+  loser.spectator = true;
+  loser.seat = -1;
+  room.queue.push(loser);
+  // ...e o primeiro da fila senta no lugar que vagou.
+  room.queue.shift();
+  incoming.spectator = false;
+  incoming.seat = seat;
+  room.players.push(incoming);
+  room.players.sort((a, b) => a.seat - b.seat);
+
+  g.rotation = { loser: loser.name, loserPoints: points, incoming: incoming.name };
+  pushLog(g, `${loser.name} perdeu (${points} pontos na mão) e saiu da mesa.`);
+  pushLog(g, `${incoming.name} entrou no lugar de ${loser.name}.`);
+  for (const p of everyone(room)) {
+    sendTo(p, {
+      type: 'chat',
+      from: 'Sistema',
+      text: `${loser.name} perdeu com ${points} pontos e deu lugar a ${incoming.name}.`,
+      at: Date.now(),
+    });
+  }
+}
+
 function broadcast(room) {
   countResult(room);
-  for (const p of room.players) {
+  rotateAfterGame(room);
+  for (const p of everyone(room)) {
     if (!p.connected || !p.client) continue;
-    p.client.send({ type: 'state', room: publicRoom(room), game: room.game ? viewFor(room.game, p.seat) : null });
-  }
-  // Espectadores veem a mesa, mas nenhuma mão.
-  for (const s of room.spectators) {
-    if (!s.client) continue;
-    s.client.send({ type: 'state', room: publicRoom(room), game: room.game ? viewFor(room.game, -1) : null, spectator: true });
+    p.client.send({
+      type: 'state',
+      room: publicRoom(room),
+      game: room.game ? viewFor(room.game, seatOf(room, p)) : null,
+      spectator: p.spectator,
+    });
   }
 }
 
 function everyone(room) {
-  return [...room.players, ...room.spectators];
+  return [...room.players, ...room.queue];
 }
 
-// Fora de partida, espectadores ocupam os assentos livres (ordem de chegada).
-function seatSpectators(room) {
+// Fora de partida, a fila ocupa os assentos livres (ordem de chegada).
+function seatFromQueue(room) {
   if (room.game && room.game.status === 'playing') return;
-  while (room.spectators.length > 0) {
+  while (room.queue.length > 0) {
     const seat = nextSeat(room);
     if (seat === -1) break;
-    const p = room.spectators.shift();
+    const p = room.queue.shift();
     p.spectator = false;
     p.seat = seat;
     room.players.push(p);
@@ -121,7 +186,7 @@ function nextSeat(room) {
 }
 
 function startGame(room) {
-  seatSpectators(room);
+  seatFromQueue(room);
   if (room.players.length < MIN_PLAYERS) {
     throw new Error(`São necessários ao menos ${MIN_PLAYERS} jogadores.`);
   }
@@ -140,6 +205,9 @@ function startGame(room) {
   else options.preferDoubleSix = true;
 
   room.game = createGame(room.players.map((p) => p.name), Math.random, options);
+  // Assento de cada jogador nesta partida: a visão final usa este mapa porque a
+  // troca de lugar no fim da partida muda os assentos da sala.
+  room.gameSeats = new Map(room.players.map((p, i) => [p.id, i]));
   broadcast(room);
 }
 
@@ -153,8 +221,11 @@ function handleMessage(player, raw) {
     return errorTo(player, 'Mensagem inválida.');
   }
   if (!msg || typeof msg.type !== 'string') return errorTo(player, 'Mensagem inválida.');
-  if (player.spectator && GAME_ACTIONS.includes(msg.type)) {
-    return errorTo(player, 'Você está assistindo: aguarde a próxima partida para jogar.');
+  // Quem está na fila não joga. Exceção: o anfitrião pode iniciar a partida
+  // mesmo estando na fila (ele pode ter perdido e ido para o fim dela).
+  const hostStarting = msg.type === 'start' && room.hostId === player.id;
+  if (player.spectator && GAME_ACTIONS.includes(msg.type) && !hostStarting) {
+    return errorTo(player, 'Você está na fila: aguarde o fim da partida para entrar na mesa.');
   }
 
   switch (msg.type) {
@@ -248,9 +319,9 @@ function leaveRoom(player) {
   const room = player.room;
   if (!room) return;
   if (player.spectator) {
-    room.spectators = room.spectators.filter((p) => p !== player);
+    room.queue = room.queue.filter((p) => p !== player);
     player.room = null;
-    if (room.players.length === 0 && room.spectators.length === 0) rooms.delete(room.code);
+    if (room.players.length === 0 && room.queue.length === 0) rooms.delete(room.code);
     else broadcast(room);
     return;
   }
@@ -258,7 +329,7 @@ function leaveRoom(player) {
   room.players = room.players.filter((p) => p !== player);
   player.room = null;
 
-  if (room.players.length === 0 && room.spectators.length === 0) {
+  if (room.players.length === 0 && room.queue.length === 0) {
     rooms.delete(room.code);
     return;
   }
@@ -266,6 +337,7 @@ function leaveRoom(player) {
   // não deixar mãos/índices inconsistentes.
   if (wasPlaying) {
     room.game = null;
+    room.gameSeats = null;
     for (const p of room.players) {
       if (p.connected) sendTo(p, { type: 'chat', from: 'Sistema', text: `${player.name} saiu da mesa. A partida foi encerrada.`, at: Date.now() });
     }
@@ -273,7 +345,7 @@ function leaveRoom(player) {
   // Reindexa assentos para manter os índices consistentes.
   room.players.sort((a, b) => a.seat - b.seat);
   room.players.forEach((p, i) => { p.seat = i; });
-  seatSpectators(room);
+  seatFromQueue(room);
   if (room.hostId === player.id) {
     const nextHost = room.players.find((p) => p.connected) || room.players[0];
     room.hostId = nextHost.id;
@@ -294,11 +366,12 @@ function joinRoom(client, msg) {
     }
   } else {
     const code = makeRoomCode();
-    room = { code, hostId: null, players: [], spectators: [], game: null, scores: {}, lastWinnerName: null, createdAt: Date.now() };
+    room = { code, hostId: null, players: [], queue: [], game: null, gameSeats: null, scores: {}, lastWinnerName: null, createdAt: Date.now() };
     rooms.set(code, room);
   }
 
-  // Mesa cheia ou partida em andamento: entra como espectador.
+  // Mesa cheia ou partida em andamento: entra no FIM da fila, na ordem de
+  // chegada (o 1º da fila é o 5º jogador da sala).
   const seat = nextSeat(room);
   const spectator = seat === -1 || Boolean(room.game && room.game.status === 'playing');
 
@@ -313,7 +386,7 @@ function joinRoom(client, msg) {
     client,
     room,
   };
-  if (spectator) room.spectators.push(player);
+  if (spectator) room.queue.push(player);
   else room.players.push(player);
   if (!room.hostId) room.hostId = player.id;
   client.player = player;

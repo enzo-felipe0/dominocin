@@ -1,6 +1,7 @@
 # Dominó Multiplayer (web, rede local)
 
-Jogo de dominó para 2 a 4 jogadores no navegador. O servidor roda em Node.js puro,
+Jogo de dominó para 2 a 4 jogadores na mesa (com fila de espera para quem chega
+depois) no navegador. O servidor roda em Node.js puro,
 sem nenhuma dependência externa (nem `npm install` é necessário) e serve tanto a
 interface quanto o WebSocket usado para sincronizar as jogadas.
 
@@ -75,6 +76,26 @@ anterior terminar empatada, vale a regra antiga: começa a maior carroça; sem c
 A soma da mão é a soma dos números das peças que sobraram. É usada para decidir o
 vencedor no jogo fechado. A sala mantém um **placar de vitórias** acumulado
 (Jogador X venceu Y vezes), exibido no painel lateral e na tela de fim de partida.
+
+### Fila de espera (mais de 4 jogadores)
+
+A mesa tem **4 lugares**, mas a sala aceita mais gente: quem chega depois entra
+numa **fila por ordem de chegada** — o primeiro a entrar depois do 4º é o **5º
+jogador**, o seguinte é o 6º, e assim por diante. A fila aparece no painel de
+jogadores (ex.: `⏳ Fila: 5º Fabio · 6º Davi`) e quem está nela assiste à partida,
+sem mão e sem poder jogar.
+
+No fim de cada partida acontece a troca de lugar:
+
+- **Perde quem ficar com a maior contagem de pontos na mão.** Empate na maior
+  soma: perde quem tiver mais peças; persistindo, o que se sentou por último. O
+  vencedor nunca é o perdedor.
+- O perdedor **sai da mesa e vai para o fim da fila**; o **1º da fila senta no
+  assento que vagou**. Com 6 na sala, o perdedor fica em 6º, o 6º vira 5º e o 5º
+  assume o lugar na mesa.
+- Sem ninguém na fila, a mesa continua igual e o perdedor joga a próxima.
+- Quem está na fila só volta a jogar quando perder alguém à frente; o anfitrião
+  pode iniciar a próxima partida mesmo estando na fila.
 
 ### Controles da mesa
 
@@ -305,8 +326,9 @@ No systemd, adicione `Environment=PORT=8080` na seção `[Service]`.
    comprada aparece destacada na sua mão e um aviso mostra qual foi.
 7. Com o monte vazio e sem jogada, o botão **Passar a vez** aparece no canto
    inferior direito.
-8. Ao final, o anfitrião pode clicar em **Nova partida** para jogar de novo com a
-   mesma mesa.
+8. Ao final, o anfitrião pode clicar em **Nova partida**. Quem perdeu (maior
+   contagem na mão) sai da mesa e o 1º da fila assume o lugar — com 4 na sala, a
+   mesa continua igual.
 
 O painel da direita mostra o monte, o histórico de jogadas e um chat simples para
 combinar as regras da casa.
@@ -356,7 +378,8 @@ antigas ele aparece como `skipped`, não como falha.
 O teste ponta a ponta sobe o servidor de verdade em uma porta separada, conecta
 quatro clientes WebSocket, joga uma partida completa e confere que a mesa forma
 uma cadeia válida, que as 28 peças estão contabilizadas e que todos os clientes
-concordam com o resultado.
+concordam com o resultado. Um segundo teste entra com **6 clientes** para conferir
+a fila (5º e 6º) e a troca de lugar no fim da partida.
 
 ## Limitações conhecidas
 
@@ -365,5 +388,6 @@ concordam com o resultado.
   perde a vaga (a partida em andamento é encerrada).
 - Sem HTTPS/WSS: use em rede local confiável. Para expor na internet, coloque um
   proxy reverso (Nginx/Caddy) com TLS na frente.
-- Máximo de 4 jogadores por mesa. O placar de vitórias é acumulado enquanto a sala
+- Máximo de 4 jogadores **na mesa**; os demais esperam na fila e entram quando
+  alguém perde uma partida. O placar de vitórias é acumulado enquanto a sala
   existir; reiniciar o servidor (ou esvaziar a sala) zera o placar.

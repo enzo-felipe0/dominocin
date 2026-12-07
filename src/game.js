@@ -99,7 +99,7 @@ function emitEvent(game, event) {
   game.lastEvent = { ...event, seq: game.eventSeq };
 }
 
-function pushLog(game, msg) {
+export function pushLog(game, msg) {
   game.log.push({ at: Date.now(), msg });
   if (game.log.length > 200) game.log.shift();
 }
@@ -344,6 +344,26 @@ export function handSums(game) {
   return game.players.map((p) => p.hand.reduce((s, t) => s + pipSum(t), 0));
 }
 
+/**
+ * Quem perdeu a partida: o jogador com a MAIOR contagem de pontos na mão. É ele
+ * quem sai da mesa para dar lugar a quem está na fila.
+ * Empate na maior soma: perde quem tiver mais peças; persistindo, o de assento
+ * maior (o que se sentou por último). O vencedor nunca é o perdedor.
+ * @returns {number|null} assento do perdedor, ou null se não há como decidir
+ */
+export function loserIndex(game) {
+  if (game.status !== 'finished') return null;
+  const sums = handSums(game);
+  const seats = game.players.map((_, i) => i).filter((i) => i !== game.winner);
+  if (seats.length === 0) return null;
+  return seats.reduce((worst, i) => {
+    const better = sums[i] - sums[worst]
+      || game.players[i].hand.length - game.players[worst].hand.length
+      || i - worst;
+    return better > 0 ? i : worst;
+  });
+}
+
 /** Estado visível para um jogador: esconde as mãos dos outros. */
 export function viewFor(game, playerIndex) {
   return {
@@ -354,6 +374,9 @@ export function viewFor(game, playerIndex) {
     stockCount: game.stock.length,
     winner: game.winner,
     finishReason: game.finishReason,
+    // Quem perdeu (maior contagem na mão) e a troca de lugar feita no fim.
+    loser: loserIndex(game),
+    rotation: game.rotation || null,
     players: game.players.map((p, i) => ({
       id: p.id,
       seat: p.seat,

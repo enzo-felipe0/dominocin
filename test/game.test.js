@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   fullDeck, createGame, playTile, drawTile, drawAllStock, passTurn, legalPlacements,
-  viewFor, handHasPlayable, pipSum, tileKey, HAND_SIZE,
+  viewFor, handHasPlayable, pipSum, tileKey, HAND_SIZE, loserIndex,
 } from '../src/game.js';
 
 // RNG determinístico para os testes.
@@ -236,4 +236,47 @@ test('o estado enviado esconde a mão dos outros jogadores', () => {
 test('soma de pontos da mão', () => {
   assert.equal(pipSum([6, 6]), 12);
   assert.equal(pipSum([0, 1]), 1);
+});
+
+// ---------- Quem perde (sai da mesa para o 1º da fila entrar) ----------
+
+test('perde quem ficou com a maior contagem na mão', () => {
+  const g = createGame(['a', 'b', 'c'], seeded(29));
+  assert.equal(loserIndex(g), null, 'partida em andamento não tem perdedor');
+  g.board = [{ tile: [2, 2], left: 2, right: 2 }];
+  g.turn = 0;
+  g.players[0].hand = [[2, 5]];          // bate: 0 pontos
+  g.players[1].hand = [[1, 1], [3, 4]];  // 9 pontos
+  g.players[2].hand = [[5, 5], [4, 6]];  // 20 pontos
+  playTile(g, 0, [2, 5], 'right');
+  assert.equal(g.status, 'finished');
+  assert.equal(g.winner, 0);
+  assert.equal(loserIndex(g), 2);
+  assert.equal(viewFor(g, 0).loser, 2, 'a visão final informa quem perdeu');
+});
+
+test('jogo fechado: o perdedor é o de maior soma, nunca o vencedor', () => {
+  const g = createGame(['a', 'b'], seeded(23));
+  g.board = [{ tile: [0, 0], left: 0, right: 0 }];
+  g.stock = [];
+  g.turn = 0;
+  g.players[0].hand = [[5, 6]]; // 11 pontos
+  g.players[1].hand = [[1, 2]]; // 3 pontos
+  passTurn(g, 0);
+  assert.equal(g.winner, 1);
+  assert.equal(loserIndex(g), 0);
+});
+
+test('empate na maior soma: perde quem tem mais peças na mão', () => {
+  const g = createGame(['a', 'b', 'c'], seeded(31));
+  g.board = [{ tile: [0, 0], left: 0, right: 0 }];
+  g.stock = [];
+  g.turn = 0;
+  g.players[0].hand = [[5, 6]];             // 11 pontos, 1 peça
+  g.players[1].hand = [[1, 2], [3, 5]];     // 11 pontos, 2 peças
+  g.players[2].hand = [[1, 1]];             // 2 pontos
+  passTurn(g, 0);
+  assert.equal(g.status, 'finished');
+  assert.equal(g.winner, 2);
+  assert.equal(loserIndex(g), 1, 'empate em pontos: mais peças perde');
 });

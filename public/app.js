@@ -163,7 +163,7 @@ function handle(msg) {
       state.myId = msg.playerId;
       state.spectator = Boolean(msg.spectator);
       showTable();
-      if (state.spectator) toast('Você entrou como espectador. Entra na mesa na próxima partida, se houver lugar.');
+      if (state.spectator) toast('Você entrou na fila. Entra na mesa quando alguém perder uma partida.');
       break;
     case 'state':
       state.room = msg.room;
@@ -344,30 +344,50 @@ function initials(name) {
 function renderPlayers() {
   const g = state.game;
   ui.players.innerHTML = '';
-  state.room.players.forEach((p, i) => {
-    const isTurn = g && g.status === 'playing' && g.turn === i;
-    const handCount = g ? g.players[i]?.handCount : 0;
-    const passed = g ? g.players[i]?.passed : false;
+  state.room.players.forEach((p) => {
+    // Depois da troca de lugar no fim da partida o assento na sala não é mais o
+    // assento da partida: a mão/vez exibida segue o assento da partida.
+    const seat = p.gameSeat;
+    const isTurn = g && g.status === 'playing' && g.turn === seat;
+    const handCount = g && seat >= 0 ? g.players[seat]?.handCount : 0;
+    const passed = g && seat >= 0 ? g.players[seat]?.passed : false;
     const isHost = state.room.hostId === p.id;
+    // Quem entrou na mesa depois da partida (troca de lugar) ainda não tem mão.
+    const situacao = !g
+      ? 'na sala'
+      : (seat < 0 ? 'entrou agora' : `${handCount} peça${handCount === 1 ? '' : 's'}`);
     const el = document.createElement('div');
     el.className = 'player' + (isTurn ? ' active' : '');
     el.innerHTML = `
       <div class="avatar">${initials(p.name)}</div>
       <div class="who">
         <b>${escapeHtml(p.name)}${p.id === state.myId ? ' (você)' : ''}</b>
-        <span>${g ? `${handCount} peça${handCount === 1 ? '' : 's'}` : 'na sala'}${isHost ? ' · anfitrião' : ''}</span>
+        <span>${situacao}${isHost ? ' · anfitrião' : ''}</span>
       </div>
       ${passed ? '<span class="pass">passou</span>' : ''}
     `;
     ui.players.appendChild(el);
   });
-  const specs = state.room.spectators || [];
-  if (specs.length) {
-    const el = document.createElement('div');
-    el.className = 'spectators';
-    el.innerHTML = `👀 Assistindo: ${specs.map((s) => escapeHtml(s.name) + (s.id === state.myId ? ' (você)' : '')).join(', ')}`;
-    ui.players.appendChild(el);
-  }
+  renderQueue();
+}
+
+// Fila de espera (sala com mais de 4): ordem de chegada, o 1º é o 5º jogador e
+// entra na mesa assim que alguém perder uma partida.
+function renderQueue() {
+  const queue = (state.room && state.room.queue) || [];
+  if (!queue.length) return;
+  const el = document.createElement('div');
+  el.className = 'spectators';
+  el.innerHTML = '⏳ Fila: ' + queue
+    .map((p) => `${p.place}º ${escapeHtml(p.name)}${p.id === state.myId ? ' (você)' : ''}`)
+    .join(' · ');
+  ui.players.appendChild(el);
+}
+
+function myQueuePlace() {
+  const queue = (state.room && state.room.queue) || [];
+  const eu = queue.find((p) => p.id === state.myId);
+  return eu ? eu.place : null; // 5º, 6º, ... (posição na sala)
 }
 
 function pipPositions(n) {
@@ -578,7 +598,8 @@ function renderHand() {
   ui.hand.classList.toggle('hidden-hand', state.handHidden);
   const myHand = g && g.players[g.you] ? g.players[g.you].hand : null;
   if (state.spectator) {
-    ui.hand.innerHTML = '<span style="color:var(--ink-dim);font-size:14px">👀 Você está assistindo. Entra na mesa na próxima partida, se houver lugar.</span>';
+    const place = myQueuePlace();
+    ui.hand.innerHTML = `<span style="color:var(--ink-dim);font-size:14px">⏳ Você está na fila${place ? ` (${place}º)` : ''}. Entra na mesa quando a partida acabar e o perdedor sair.</span>`;
     return;
   }
   if (!myHand) {
@@ -743,7 +764,8 @@ function renderStatus() {
   ui.actions.innerHTML = '';
 
   if (!g) {
-    ui.turnInfo.textContent = state.spectator ? '👀 Assistindo · mesa cheia' : 'Sala aberta';
+    const place = myQueuePlace();
+    ui.turnInfo.textContent = place ? `⏳ Na fila · ${place}º` : 'Sala aberta';
     const isHost = state.room.hostId === state.myId;
     if (isHost) {
       const btn = document.createElement('button');
@@ -782,7 +804,8 @@ function renderStatus() {
 
   if (state.spectator) {
     const name = g.players[g.turn]?.id ?? '...';
-    ui.turnInfo.innerHTML = `👀 Assistindo · vez de <strong>${escapeHtml(name)}</strong>`;
+    const place = myQueuePlace();
+    ui.turnInfo.innerHTML = `${place ? `⏳ Na fila (${place}º)` : '👀 Assistindo'} · vez de <strong>${escapeHtml(name)}</strong>`;
     return;
   }
 
@@ -852,7 +875,11 @@ function showOverlay(g) {
       text = 'A partida foi encerrada porque um jogador saiu da mesa.';
     }
   }
-  const sums = g.players.map((p) => `${p.id}: ${p.handSum ?? 0} pts`).join(' · ');
+  // Troca de lugar: quem perdeu (maior contagem) saiu e o 1º da fila entrou.
+  if (g.rotation) {
+    text += ` ${g.rotation.loser} ficou com a maior contagem (${g.rotation.loserPoints} pts) e deu lugar a ${g.rotation.incoming}.`;
+  }
+  const sums = g.players.map((p, i) => `${p.id}: ${p.handSum ?? 0} pts${g.loser === i ? ' (perdeu)' : ''}`).join(' · ');
   const scores = (state.room && state.room.scores) || [];
   const placar = scores.length
     ? '🏆 ' + scores.slice().sort((a, b) => b.wins - a.wins).map((s) => `${s.name}: ${s.wins}`).join(' · ')
